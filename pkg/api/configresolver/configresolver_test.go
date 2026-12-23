@@ -280,7 +280,7 @@ func TestIntegratedStream(t *testing.T) {
 				},
 			}).Build(),
 			expected: &IntegratedStream{
-				Tags: []string{"rhel-coreos"},
+				Tags:   []string{"rhel-coreos"},
 			},
 		},
 		{
@@ -298,7 +298,7 @@ func TestIntegratedStream(t *testing.T) {
 				},
 			).Build(),
 			expected: &IntegratedStream{
-				Tags: []string{"only"},
+				Tags:   []string{"only"},
 			},
 		},
 		{

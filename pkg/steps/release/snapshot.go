@@ -141,14 +141,23 @@ func snapshotImportSource(sourceNamespace, sourceName, tag string, source *image
 		}
 		return nil, false
 	}
+	preferTagSource := func() (*coreapi.ObjectReference, bool) {
+		ref, ok := tagSources[tag]
+		if !ok || !api.UsableImageStreamTagImportSource(&ref) {
+			return nil, false
+		}
+		refCopy := ref
+		if refCopy.Namespace == "" && (refCopy.Kind == "ImageStreamTag" || refCopy.Kind == "ImageStreamImage") {
+			refCopy.Namespace = sourceNamespace
+		}
+		return &refCopy, true
+	}
 	// Arch numeric integrations may resolve via ART art-latest. The resolver
-	// populates TagSources with QCI floats for that stream (same contract as
-	// ocp). Prefer those over QuayImageReference(sourceName), which would miss
-	// mirrored art-latest components. Numeric fallback clears TagSources.
+	// populates TagSources with QCI floats for that stream. Prefer those over
+	// QuayImageReference(sourceName). Numeric fallback clears TagSources.
 	if _, ok := configresolver.ArtLatestStreamName(sourceNamespace, sourceName); ok {
-		if ref, ok := tagSources[tag]; ok && api.UsableImageStreamTagImportSource(&ref) {
-			refCopy := ref
-			return &refCopy, true
+		if ref, ok := preferTagSource(); ok {
+			return ref, true
 		}
 		return from, true
 	}
@@ -156,14 +165,18 @@ func snapshotImportSource(sourceNamespace, sourceName, tag string, source *image
 		if source != nil {
 			return utils.OfficialImageTagFrom(source, base), true
 		}
-		if ref, ok := tagSources[tag]; ok && api.UsableImageStreamTagImportSource(&ref) {
-			refCopy := ref
-			return &refCopy, true
+		if ref, ok := preferTagSource(); ok {
+			return ref, true
 		}
 		if len(tagSources) == 0 {
 			return utils.OfficialImageTagFrom(nil, base), true
 		}
 		return nil, false
+	}
+	// Non-official streams (including ocp-priv follow hops): use resolver
+	// TagSources when present so imports come from the providing hop.
+	if ref, ok := preferTagSource(); ok {
+		return ref, true
 	}
 	return from, true
 }
