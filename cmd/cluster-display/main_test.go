@@ -102,6 +102,26 @@ func TestGetRouter(t *testing.T) {
 			expectedContentType: "application/json",
 		},
 		{
+			name:                "hive unavailable still serves empty cluster pools",
+			url:                 "/api/v1/clusterpools",
+			hiveClient:          nil,
+			expectedCode:        200,
+			expectedBody:        "{\"data\":[]}\n",
+			expectedContentType: "application/json",
+		},
+		{
+			name:       "hive unavailable still serves other clusters",
+			url:        "/api/v1/clusters",
+			hiveClient: nil,
+			clients: map[string]ctrlruntimeclient.Client{
+				"a": fakectrlruntimeclient.NewClientBuilder().WithRuntimeObjects().Build(),
+			},
+			expectedCode: 200,
+			expectedBody: `{"data":[{"cluster":"a","error":"an error occurred while retrieving cluster information"}]}
+`,
+			expectedContentType: "application/json",
+		},
+		{
 			name:                "there are cluster pools with callback",
 			url:                 "/api/v1/clusterpools?callback=jQuery35103321760038853385_1623880606193&_=1623880606194",
 			hiveClient:          fakectrlruntimeclient.NewClientBuilder().WithRuntimeObjects(aClusterPool("4.7.0"), aClusterPool("4.6.0"), aClusterImageSet("4.7.0"), aClusterImageSet("4.6.0")).Build(),

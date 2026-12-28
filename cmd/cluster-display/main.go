@@ -302,13 +302,22 @@ func getRouter(ctx context.Context, hiveClient ctrlruntimeclient.Client, clients
 		}
 	})
 
-	allClients := map[string]ctrlruntimeclient.Client{string(api.HiveCluster): hiveClient}
+	// Hive is optional: when the hive kubeconfig is missing or disabled, keep
+	// serving /api/health and /api/v1/clusters for the remaining build farms.
+	allClients := map[string]ctrlruntimeclient.Client{}
+	if hiveClient != nil {
+		allClients[string(api.HiveCluster)] = hiveClient
+	}
 	maps.Copy(allClients, clients)
 	writeRespond := func(crd string, w http.ResponseWriter, r *http.Request) {
 		var page *Page
 		var err error
 		switch crd {
 		case "clusterpools":
+			if hiveClient == nil {
+				page = &Page{Data: []map[string]string{}}
+				break
+			}
 			page, err = cache.GetClusterPoolPage(ctx, hiveClient)
 		case "clusters":
 			skipHostedMgmt := r.URL.Query().Get("skipHostedMgmt") == "true"
@@ -469,13 +478,16 @@ func main() {
 		kubeConfigs[appCIContextName] = inClusterConfig
 	}
 
-	hiveConfig, ok := kubeConfigs[string(api.HiveCluster)]
-	if !ok {
-		logrus.WithField("context", string(api.HiveCluster)).WithError(err).Fatal("failed to find context")
-	}
-	hiveClient, err := ctrlruntimeclient.New(&hiveConfig, ctrlruntimeclient.Options{})
-	if err != nil {
-		logrus.WithError(err).Fatal("could not get Hive client for Hive kube config")
+	var hiveClient ctrlruntimeclient.Client
+	if hiveConfig, ok := kubeConfigs[string(api.HiveCluster)]; ok {
+		client, hiveErr := ctrlruntimeclient.New(&hiveConfig, ctrlruntimeclient.Options{})
+		if hiveErr != nil {
+			logrus.WithError(hiveErr).Warn("could not get Hive client; cluster pool endpoints will be empty")
+		} else {
+			hiveClient = client
+		}
+	} else {
+		logrus.WithField("context", string(api.HiveCluster)).Warn("Hive context not found; cluster pool endpoints will be empty")
 	}
 
 	clients := map[string]ctrlruntimeclient.Client{}
