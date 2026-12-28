@@ -59,7 +59,11 @@ func Run(ctx context.Context, graph api.StepGraph, agent *metrics.MetricsAgent) 
 			stepDetails = append(stepDetails, out.stepDetails)
 			if out.err != nil {
 				testCase.FailureOutput = &junit.FailureOutput{Output: out.err.Error()}
-				executionErrors = append(executionErrors, results.ForReason("step_failed").WithError(out.err).Errorf("step %s failed: %v", out.node.Step.Name(), out.err))
+				// Nest the step name in the reason so ci_operator_error_rate can be
+				// filtered by step (DPTP-2010), e.g. step_failed:ipi-install:...
+				executionErrors = append(executionErrors, results.ForReason("step_failed").WithError(
+					results.ForReason(results.Reason(out.node.Step.Name())).ForError(out.err),
+				).Errorf("step %s failed: %v", out.node.Step.Name(), out.err))
 			} else {
 				seen = append(seen, out.node.Step.Creates()...)
 				if !interrupted {

@@ -151,7 +151,9 @@ func TestStepsRun(t *testing.T) {
 				},
 			},
 			errExpected: []error{
-				results.ForReason("step_failed").WithError(errors.New("oopsie")).Errorf("step rpm failed: oopsie"),
+				results.ForReason("step_failed").WithError(
+					results.ForReason(results.Reason("rpm")).ForError(errors.New("oopsie")),
+				).Errorf("step rpm failed: oopsie"),
 			},
 		},
 		{
@@ -263,7 +265,9 @@ func TestStepsRun(t *testing.T) {
 			},
 			errExpected: []error{
 				results.ForReason("interrupted").ForError(errors.New("execution cancelled")),
-				results.ForReason("step_failed").WithError(errors.New("oopsie")).Errorf("step root failed: oopsie"),
+				results.ForReason("step_failed").WithError(
+					results.ForReason(results.Reason("root")).ForError(errors.New("oopsie")),
+				).Errorf("step root failed: oopsie"),
 			},
 			cancelled: true,
 		},
