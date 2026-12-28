@@ -194,7 +194,7 @@ func TestVault(t *testing.T) {
 					}
 				}
 			}()
-			if err := updateSecrets(tc.config, client, tc.disabledClusters); err != nil {
+			if err := updateSecrets(tc.config, client, tc.disabledClusters, 1); err != nil {
 				t.Errorf("failed to update secrets: %v", err)
 			}
 			list, err := vault.ListKV("secret")
@@ -613,7 +613,7 @@ func TestBuildSecretsToUpdate(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			itemsToUpdate, err := buildSecretsToUpdate(tc.config, tc.disabledClusters)
+			itemsToUpdate, err := buildSecretsToUpdate(tc.config, tc.disabledClusters, 1)
 			if tc.expectedError == "" {
 				if err != nil {
 					t.Fatalf("unexpected error: %v", err)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,8 +10,10 @@ import (
 	"os/exec"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/semaphore"
 
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -72,7 +75,7 @@ func parseOptions(censor *secrets.DynamicCensor) options {
 	fs.BoolVar(&o.validateOnly, "validate-only", false, "If the tool should exit after the validation")
 	fs.StringVar(&o.outputFile, "output-file", "", "output file for dry-run mode")
 	fs.StringVar(&o.logLevel, "log-level", "info", fmt.Sprintf("Log level is one of %v.", logrus.AllLevels))
-	fs.IntVar(&o.maxConcurrency, "concurrency", 1, "Maximum number of concurrent in-flight goroutines to BitWarden.")
+	fs.IntVar(&o.maxConcurrency, "concurrency", 1, "Maximum number of concurrent command executions when generating secrets.")
 
 	fs.BoolVar(&o.enableGsmSync, "enable-gsm-sync", false, "Whether to enable syncing cluster-init secrets to GSM.")
 	fs.StringVar(&o.gsmCredentialsFile, "gsm-credentials-file", "", "Path to GCP service account credentials.")
@@ -93,6 +96,9 @@ func (o *options) validateOptions() error {
 		return fmt.Errorf("invalid log level specified: %w", err)
 	}
 	logrus.SetLevel(level)
+	if o.maxConcurrency < 1 {
+		return fmt.Errorf("--concurrency must be at least 1, got %d", o.maxConcurrency)
+	}
 	if !o.dryRun {
 		if err := o.secrets.Validate(); err != nil {
 			return err
@@ -226,14 +232,16 @@ func fmtExecCmdErr(action, cmd string, wrappedErr error, stdout, stderr []byte, 
 		stdout, stderrPreamble, stderr)
 }
 
-func updateSecrets(config secretgenerator.Config, client secrets.Client, disabledClusters sets.Set[string]) error {
+func updateSecrets(config secretgenerator.Config, client secrets.Client, disabledClusters sets.Set[string], maxConcurrency int) error {
 	var errs []error
 
-	secretsToUpdate, err := buildSecretsToUpdate(config, disabledClusters)
+	secretsToUpdate, err := buildSecretsToUpdate(config, disabledClusters, maxConcurrency)
 	if err != nil {
 		errs = append(errs, err)
 	}
 
+	// Vault setItemAtPath is read-modify-write without locking, so uploads stay
+	// serial to avoid races when multiple fields share an item path.
 	for _, item := range secretsToUpdate {
 		logger := logrus.WithField("item", item.ItemName)
 		for _, field := range item.Fields {
@@ -268,22 +276,30 @@ type FieldUpdateInfo struct {
 	Payload   []byte
 }
 
-func buildSecretsToUpdate(config secretgenerator.Config, disabledClusters sets.Set[string]) ([]ItemUpdateInfo, error) {
-	var errs []error
-	var secretsToUpdate []ItemUpdateInfo
+type fieldJob struct {
+	itemIdx   int
+	fieldName string
+	cmd       string
+	cluster   string
+	itemName  string
+}
 
-	for _, item := range config {
-		logger := logrus.WithField("item", item.ItemName)
-		itemStruct := ItemUpdateInfo{
+func buildSecretsToUpdate(config secretgenerator.Config, disabledClusters sets.Set[string], maxConcurrency int) ([]ItemUpdateInfo, error) {
+	if len(config) == 0 {
+		return nil, nil
+	}
+
+	secretsToUpdate := make([]ItemUpdateInfo, len(config))
+	var jobs []fieldJob
+
+	for itemIdx, item := range config {
+		secretsToUpdate[itemIdx] = ItemUpdateInfo{
 			ItemName: item.ItemName,
+			Notes:    item.Notes,
 		}
-		if item.Notes != "" {
-			logger = logger.WithField("notes", item.Notes)
-			itemStruct.Notes = item.Notes
-		}
-
 		for _, field := range item.Fields {
-			logger = logger.WithFields(logrus.Fields{
+			logger := logrus.WithFields(logrus.Fields{
+				"item":    item.ItemName,
 				"field":   field.Name,
 				"command": field.Cmd,
 				"cluster": field.Cluster,
@@ -292,20 +308,70 @@ func buildSecretsToUpdate(config secretgenerator.Config, disabledClusters sets.S
 				logger.Info("ignored field for disabled cluster")
 				continue
 			}
-			logger.Info("processing field")
-			out, err := executeCommand(field.Cmd)
-			if err != nil {
-				msg := "failed to generate field"
-				logger.WithError(err).Error(msg)
-				errs = append(errs, errors.New(msg))
-				continue
-			}
-			itemStruct.Fields = append(itemStruct.Fields, FieldUpdateInfo{
-				FieldName: field.Name,
-				Payload:   out,
+			jobs = append(jobs, fieldJob{
+				itemIdx:   itemIdx,
+				fieldName: field.Name,
+				cmd:       field.Cmd,
+				cluster:   field.Cluster,
+				itemName:  item.ItemName,
 			})
 		}
-		secretsToUpdate = append(secretsToUpdate, itemStruct)
+	}
+
+	if len(jobs) == 0 {
+		return secretsToUpdate, nil
+	}
+
+	logrus.WithField("concurrency", maxConcurrency).WithField("fields", len(jobs)).Info("Generating secret fields")
+
+	type fieldResult struct {
+		itemIdx   int
+		fieldName string
+		payload   []byte
+		err       error
+	}
+
+	results := make([]fieldResult, len(jobs))
+	sem := semaphore.NewWeighted(int64(maxConcurrency))
+	var wg sync.WaitGroup
+	ctx := context.Background()
+
+	for i, job := range jobs {
+		if err := sem.Acquire(ctx, 1); err != nil {
+			return nil, fmt.Errorf("failed to acquire semaphore: %w", err)
+		}
+		wg.Add(1)
+		go func(i int, job fieldJob) {
+			defer wg.Done()
+			defer sem.Release(1)
+			logger := logrus.WithFields(logrus.Fields{
+				"item":    job.itemName,
+				"field":   job.fieldName,
+				"command": job.cmd,
+				"cluster": job.cluster,
+			})
+			logger.Info("processing field")
+			out, err := executeCommand(job.cmd)
+			if err != nil {
+				logger.WithError(err).Error("failed to generate field")
+				results[i] = fieldResult{itemIdx: job.itemIdx, fieldName: job.fieldName, err: errors.New("failed to generate field")}
+				return
+			}
+			results[i] = fieldResult{itemIdx: job.itemIdx, fieldName: job.fieldName, payload: out}
+		}(i, job)
+	}
+	wg.Wait()
+
+	var errs []error
+	for _, result := range results {
+		if result.err != nil {
+			errs = append(errs, result.err)
+			continue
+		}
+		secretsToUpdate[result.itemIdx].Fields = append(secretsToUpdate[result.itemIdx].Fields, FieldUpdateInfo{
+			FieldName: result.fieldName,
+			Payload:   result.payload,
+		})
 	}
 
 	return secretsToUpdate, utilerrors.NewAggregate(errs)
@@ -378,7 +444,7 @@ func generateSecrets(o options, censor *secrets.DynamicCensor) (errs []error) {
 		}
 	}
 
-	if err := updateSecrets(o.config, client, o.disabledClusters); err != nil {
+	if err := updateSecrets(o.config, client, o.disabledClusters, o.maxConcurrency); err != nil {
 		errs = append(errs, fmt.Errorf("failed to update secrets: %w", err))
 	}
 
