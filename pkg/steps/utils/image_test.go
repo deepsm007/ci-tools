@@ -655,9 +655,8 @@ func TestGetEvaluator(t *testing.T) {
 					},
 				},
 			},
-			tags:        sets.New[string]("tag1", "m-tag1", "m-tag2"),
-			expected:    false,
-			expectedErr: fmt.Errorf("failed to import tag(s) [m-tag1,m-tag2] on image stream imported/is because of missing definition in the spec"),
+			tags:     sets.New[string]("tag1", "m-tag1", "m-tag2"),
+			expected: false,
 		},
 		{
 			name:   "wait for requested tag not yet visible in spec",

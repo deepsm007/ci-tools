@@ -245,13 +245,16 @@ func getEvaluator(ctx context.Context, client ctrlruntimeclient.Client, ns, name
 				}
 			}
 			if diff := tags.Difference(checkedTags); diff.Len() > 0 {
+				// Always treat missing Spec tags as retryable (DPTP-4936). After an
+				// Update() that just wrote tags, the informer-backed client can still
+				// serve a stale empty ImageStream; failing hard caused transient
+				// release-import flakes. WaitForImportingISTag's timeout bounds the wait.
+				// waitForSpecTags remains for API compatibility with WaitForSpecTags().
+				_ = waitForSpecTags
 				l := diff.UnsortedList()
 				sort.Strings(l)
-				if waitForSpecTags {
-					logrus.Debugf("Waiting for tag definition(s) [%s] on image stream %s/%s ...", strings.Join(l, ","), stream.Namespace, stream.Name)
-					return false, nil
-				}
-				return false, fmt.Errorf("failed to import tag(s) [%s] on image stream %s/%s because of missing definition in the spec", strings.Join(l, ","), stream.Namespace, stream.Name)
+				logrus.Debugf("Waiting for tag definition(s) [%s] on image stream %s/%s ...", strings.Join(l, ","), stream.Namespace, stream.Name)
+				return false, nil
 			}
 			return true, nil
 		default:
