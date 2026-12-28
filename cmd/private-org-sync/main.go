@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/sync/semaphore"
 
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -48,6 +50,8 @@ type options struct {
 
 	excludeBranchPatterns   privateorg.ArrayFlags
 	compiledExcludePatterns []*regexp.Regexp
+
+	maxConcurrency int
 }
 
 const defaultPrefix = "https://github.com"
@@ -108,6 +112,13 @@ func (o *options) validate() []error {
 		o.compiledExcludePatterns = append(o.compiledExcludePatterns, re)
 	}
 
+	if o.maxConcurrency == 0 {
+		o.maxConcurrency = 4
+	}
+	if o.maxConcurrency < 1 {
+		errs = append(errs, fmt.Errorf("--concurrency must be at least 1, got %d", o.maxConcurrency))
+	}
+
 	if err := o.WhitelistOptions.Validate(); err != nil {
 		errs = append(errs, err)
 
@@ -146,6 +157,7 @@ func gatherOptions() options {
 	fs.BoolVar(&o.failOnNonexistentDst, "fail-on-missing-destination", false, "Set true to make the tool to consider missing sync destination as an error")
 
 	fs.BoolVar(&o.debug, "debug", false, "Set true to enable debug logging level")
+	fs.IntVar(&o.maxConcurrency, "concurrency", 4, "Maximum number of repositories to sync concurrently.")
 
 	o.Options.Bind(fs)
 	o.WhitelistOptions.Bind(fs)
@@ -739,15 +751,34 @@ func main() {
 		flattenedOrgs.Insert(o.org)
 	}
 
+	logrus.WithField("concurrency", o.maxConcurrency).WithField("repos", len(grouped)).Info("Syncing repositories")
+	sem := semaphore.NewWeighted(int64(o.maxConcurrency))
+	var wg sync.WaitGroup
+	var errLock sync.Mutex
+	ctx := interrupts.Context()
+
 	for key, branches := range grouped {
-		syncer.logger = logrus.WithFields(logrus.Fields{"org": key.org, "repo": key.repo})
-
-		dstRepo := privateorg.MirroredRepoName(key.org, key.repo, flattenedOrgs)
-
-		if err := syncer.syncRepo(key.org, key.repo, o.targetOrg, dstRepo, branches); err != nil {
-			errs = append(errs, fmt.Errorf("%s/%s: %w", key.org, key.repo, err))
+		key, branches := key, branches
+		if err := sem.Acquire(ctx, 1); err != nil {
+			errs = append(errs, fmt.Errorf("failed to acquire semaphore: %w", err))
+			break
 		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer sem.Release(1)
+
+			repoSyncer := syncer
+			repoSyncer.logger = logrus.WithFields(logrus.Fields{"org": key.org, "repo": key.repo})
+			dstRepo := privateorg.MirroredRepoName(key.org, key.repo, flattenedOrgs)
+			if err := repoSyncer.syncRepo(key.org, key.repo, o.targetOrg, dstRepo, branches); err != nil {
+				errLock.Lock()
+				errs = append(errs, fmt.Errorf("%s/%s: %w", key.org, key.repo, err))
+				errLock.Unlock()
+			}
+		}()
 	}
+	wg.Wait()
 
 	if len(errs) > 0 {
 		logrus.WithError(utilerrors.NewAggregate(errs)).Fatal("There were failures")
