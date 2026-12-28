@@ -4,6 +4,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -18,6 +20,7 @@ import (
 	"sigs.k8s.io/prow/pkg/logrusutil"
 	"sigs.k8s.io/prow/pkg/plugins"
 	"sigs.k8s.io/prow/pkg/pod-utils/downwardapi"
+	"sigs.k8s.io/yaml"
 
 	"github.com/openshift/ci-tools/pkg/api"
 	"github.com/openshift/ci-tools/pkg/config"
@@ -405,7 +408,67 @@ repoLoop:
 	return sets.List(failing)
 }
 
-const maxRepos = 10
+const (
+	maxRepos                 = 10
+	openshiftPrivWhitelistPath = "core-services/openshift-priv/_whitelist.yaml"
+)
+
+type openshiftPrivWhitelist struct {
+	Whitelist map[string][]string `json:"whitelist"`
+}
+
+func loadOpenshiftPrivWhitelist(data []byte) (sets.Set[string], error) {
+	var parsed openshiftPrivWhitelist
+	if err := yaml.Unmarshal(data, &parsed); err != nil {
+		return nil, err
+	}
+	repos := sets.New[string]()
+	for org, names := range parsed.Whitelist {
+		for _, name := range names {
+			repos.Insert(fmt.Sprintf("%s/%s", org, name))
+		}
+	}
+	return repos, nil
+}
+
+// gatherAddedWhitelistRepos returns org/repo pairs newly added to the
+// openshift-priv whitelist since baseSHA (DPTP-5303).
+func gatherAddedWhitelistRepos(releaseRepoPath, baseSHA string, logger *logrus.Entry) []string {
+	diffCmd := exec.Command("git", "-C", releaseRepoPath, "diff", "--name-only", baseSHA, "HEAD", "--", openshiftPrivWhitelistPath)
+	changed, err := diffCmd.Output()
+	if err != nil || strings.TrimSpace(string(changed)) == "" {
+		return nil
+	}
+
+	headPath := filepath.Join(releaseRepoPath, openshiftPrivWhitelistPath)
+	headData, err := os.ReadFile(headPath)
+	if err != nil {
+		logger.WithError(err).Warnf("Could not read %s at HEAD", openshiftPrivWhitelistPath)
+		return nil
+	}
+	headRepos, err := loadOpenshiftPrivWhitelist(headData)
+	if err != nil {
+		logger.WithError(err).Warnf("Could not parse %s at HEAD", openshiftPrivWhitelistPath)
+		return nil
+	}
+
+	baseRepos := sets.New[string]()
+	baseCmd := exec.Command("git", "-C", releaseRepoPath, "show", fmt.Sprintf("%s:%s", baseSHA, openshiftPrivWhitelistPath))
+	if baseData, baseErr := baseCmd.Output(); baseErr == nil {
+		parsed, parseErr := loadOpenshiftPrivWhitelist(baseData)
+		if parseErr != nil {
+			logger.WithError(parseErr).Warnf("Could not parse %s at %s", openshiftPrivWhitelistPath, baseSHA)
+		} else {
+			baseRepos = parsed
+		}
+	}
+
+	added := headRepos.Difference(baseRepos)
+	if added.Len() > 0 {
+		logger.Infof("Found %d repo(s) newly added to openshift-priv whitelist", added.Len())
+	}
+	return sets.List(added)
+}
 
 func gatherModifiedRepos(releaseRepoPath string, logger *logrus.Entry) []string {
 	jobSpec, err := downwardapi.ResolveSpecFromEnv()
@@ -442,6 +505,10 @@ func gatherModifiedRepos(releaseRepoPath string, logger *logrus.Entry) []string 
 				orgRepos.Insert(fmt.Sprintf("%s/%s", org, repo))
 			}
 		}
+	}
+
+	for _, orgRepo := range gatherAddedWhitelistRepos(releaseRepoPath, jobSpec.Refs.BaseSHA, logger) {
+		orgRepos.Insert(orgRepo)
 	}
 
 	if orgRepos.Len() > maxRepos {
