@@ -46,6 +46,7 @@ import (
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/scheme"
 	authclientset "k8s.io/client-go/kubernetes/typed/authorization/v1"
 	coreclientset "k8s.io/client-go/kubernetes/typed/core/v1"
@@ -1568,7 +1569,16 @@ func (o *options) initializeNamespace() error {
 	// if the namespace will be reused.
 	annotationUpdates[nsttl.AnnotationNamespaceLastActive] = time.Now().Format(time.RFC3339)
 
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	// Controllers (ns-ttl, finalizers, etc.) often update the same Namespace while
+	// we annotate it. DefaultRetry is only ~50ms total and still loses races
+	// (DPTP-5326); use a longer backoff so initialize succeeds under contention.
+	namespaceUpdateBackoff := wait.Backoff{
+		Steps:    12,
+		Duration: 50 * time.Millisecond,
+		Factor:   1.5,
+		Jitter:   0.1,
+	}
+	if err := retry.RetryOnConflict(namespaceUpdateBackoff, func() error {
 		ns := &coreapi.Namespace{}
 		if err := client.Get(ctx, ctrlruntimeclient.ObjectKey{Name: o.namespace}, ns); err != nil {
 			return err
@@ -1595,7 +1605,7 @@ func (o *options) initializeNamespace() error {
 
 		updateErr := client.Update(ctx, ns)
 		if kerrors.IsForbidden(updateErr) {
-			logrus.WithError(err).Warn("Could not edit namespace because you do not have permission to update the namespace.")
+			logrus.WithError(updateErr).Warn("Could not edit namespace because you do not have permission to update the namespace.")
 			return nil
 		}
 		return updateErr
